@@ -1,0 +1,63 @@
+<div align="center">
+
+# Sony α7R II 模拟器
+
+**在 QEMU 中运行原厂相机界面，拍摄 4240 万像素级模拟照片，再用原厂界面回放。**
+
+[English](README.md) · [构建指南](docs/BUILD.md) · [启动指南](docs/RUN.md) · [验证结果](STATUS.md) · [硬件研究](docs/reference/RE_FRONTEND.md)
+
+<img src="docs/images/a7r2-playback-lake.png" width="640" alt="模拟器重启后，原厂回放界面显示第二张湖景照片">
+
+*重启模拟器后从虚拟 SD 卡打开第二张照片。湖景为自制测试图。*
+
+</div>
+
+## 目前能做什么
+
+`sony-a7r2` 面向 Sony ILCE-7RM2 4.01，使用 QEMU 10.1.0 模拟 CXD90014（BIONZ X）平台。自定义启动环境加载原厂内核和相机软件，菜单、媒体数据库、文件写入和回放由原厂程序处理。
+
+| 功能 | 已验证的范围 |
+| --- | --- |
+| 操作和取景 | 原厂菜单、按键、动态灰阶图或自选场景 |
+| 快门与防抖 | 半按、全按、曝光和读出流程，防抖控制器的启动与模式应答 |
+| 静态照片 | 7952 × 5304 JPEG 和 LibRaw 可解码的压缩 ARW |
+| 回放 | 分两次拍摄，退出后重新启动，能在两张照片之间翻页 |
+| 录像 | 4K 25p 模式下能看到监看画面与 REC 标志，尚未验证可播放的视频文件 |
+
+真实传感器、完整 ISP 显影和防抖机构运动仍未实现。JPEG 和 RAW 使用同一模拟场景，二者分别生成。回放显示的是相机文件中的嵌入预览。
+
+## 第一步，先跑不需要固件的测试
+
+按[构建指南](docs/BUILD.md)准备编译环境。在本目录执行以下命令，成功时会看到 24 项测试通过。
+
+```sh
+./setup-qemu.sh
+(cd qemu/build && ../configure --target-list=arm-softmmu --disable-docs --disable-werror --enable-plugins)
+ninja -C qemu/build qemu-system-arm
+python3 -B tests/test_a7r2_frontend.py
+```
+
+## 第二步，准备自己的相机文件
+
+**只有更新包无法启动到完整相机界面。** 还需要同一型号、匹配 4.01 的逻辑 NAND 备份。具体步骤见[编译辅助工具](docs/BUILD.md#build-the-guest-helper)和[准备运行文件](docs/RUN.md#prepare-private-inputs)。
+
+- `firmware/Update_ILCE7RM2V401.exe` 存放自己的原厂更新包。
+- `artifacts/dump/NAND.BIN` 存放自己的逻辑 NAND 备份，大小为 506,462,208 字节。
+- `artifacts/card.img` 使用可写的 4 GiB FAT32 测试卡镜像副本。请勿使用物理设备路径。
+
+启动脚本显式启用 `research-hle=on` 和本地提取的控制器应答。模拟静态拍摄、UHS-I 和静音输入分别有独立选项，详见[功能边界](STATUS.md)。
+
+## 第三步，拍一张照片
+
+完成启动准备并进入安装了 Pillow 的 Python 环境后，可以用仓库内的湖景测试，也可以把图片路径换成自己的照片。
+
+```sh
+python3 tools/a7r2_scene.py docs/images/a7r2-raw-lake.png \
+  -drive if=sd,format=raw,file=artifacts/card.img
+```
+
+按 **M** 进入菜单，用方向键和回车确认。设置 3:2、最大尺寸、压缩 RAW + JPEG。按住 **S** 半按快门，再按空格全按，先松开空格后松开 S。等待写卡结束，按 **P** 回放，用左右键翻页。
+
+退出模拟器后，可按[验证步骤](docs/RUN.md#check-the-files)检查同名的 ARW 和 JPEG。请将升级包、NAND、Backup.bin、运行日志、内存转储、反编译结果和带原始元数据的照片保留在本地。
+
+项目基于 Oein、Kagander、voxivoid 和 AlphaPrism 社区的工作，并参考了 Gimmer268 的同固件研究。详见[作者与来源](NOTICE.md)和 [GPL v2 许可证](LICENSE)。本项目与 Sony 无隶属关系。
