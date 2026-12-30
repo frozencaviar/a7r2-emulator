@@ -2,7 +2,7 @@
 
 # Sony α7R II 模拟器
 
-**在 QEMU 中运行原厂相机界面，拍摄 4240 万像素级模拟照片，再用原厂界面回放。**
+**只需 Sony 官方 4.01 Windows 更新包，即可在 QEMU 启动原厂相机界面。无需真机、NAND 备份或现成的 SD 卡镜像。**
 
 [English](README.md) · [构建指南](docs/BUILD.md) · [启动指南](docs/RUN.md) · [验证结果](STATUS.md) · [硬件研究](docs/reference/RE_FRONTEND.md)
 
@@ -28,32 +28,42 @@
 
 ## 第一步，先跑不需要固件的测试
 
-按[构建指南](docs/BUILD.md)准备编译环境。在本目录执行以下命令，成功时会看到 24 项测试通过。
+按[构建指南](docs/BUILD.md)准备编译环境。在本目录执行以下命令，成功时会看到 33 项测试通过。
 
 ```sh
 ./setup-qemu.sh
 (cd qemu/build && ../configure --target-list=arm-softmmu --disable-docs --disable-werror --enable-plugins)
 ninja -C qemu/build qemu-system-arm
-python3 -B tests/test_a7r2_frontend.py
+python3 -B -m unittest discover -s tests
 ```
 
-## 第二步，准备自己的相机文件
+## 第二步，从官方更新包启动
 
-**只有更新包无法启动到完整相机界面。** 还需要同一型号、匹配 4.01 的逻辑 NAND 备份。具体步骤见[编译辅助工具](docs/BUILD.md#build-the-guest-helper)和[准备运行文件](docs/RUN.md#prepare-private-inputs)。
+先[编译 ARM 辅助程序](docs/BUILD.md#build-the-guest-helper)，再按[启动指南](docs/RUN.md#install-the-unpacking-dependency)准备 Python 环境并安装 fwtool.py。将自己的 `Update_ILCE7RM2V401.exe` 放入 `firmware/`，在虚拟环境里运行以下命令。
 
-- `firmware/Update_ILCE7RM2V401.exe` 存放自己的原厂更新包。
-- `artifacts/dump/NAND.BIN` 存放自己的逻辑 NAND 备份，大小为 506,462,208 字节。
-- `artifacts/card.img` 使用可写的 4 GiB FAT32 测试卡镜像副本。请勿使用物理设备路径。
+```sh
+python tools/unpack_a7r2.py
+python tools/prepare_a7r2.py --synthetic
+export A7R2_SYNTHETIC=CX79500_UC2
+./tools/run_a7r2.sh -icount shift=1,sleep=off \
+  -M still-capture=on,sd-uhs-u3=on \
+  -global cxd90014-aif.lv-source=ramp
+```
 
-启动脚本显式启用 `research-hle=on` 和本地提取的控制器应答。模拟静态拍摄、UHS-I 和静音输入分别有独立选项，详见[功能边界](STATUS.md)。
+解包工具校验完整安装包，不执行 EXE。运行文件和 4 GiB FAT32 虚拟卡保存在 `artifacts/state/synthetic/CX79500_UC2/`。重新打开终端后，再执行最后两条命令即可。首次启动需要几分钟，按回车创建媒体数据库，完成后再次确认。
+
+| 首次建库 | 动态灰阶取景 |
+| :---: | :---: |
+| ![原厂创建数据库提示](docs/images/a7r2-updater-first-boot.png) | ![建库后原厂取景界面](docs/images/a7r2-updater-live.png) |
+
+启动脚本显式启用 `research-hle=on` 和本地提取的控制器应答。默认验证使用美区出厂模板。`CX79501_CN2` 两次均在首次绘制界面时中止。其他模板和原有真机备份启动方式见[运行指南](docs/RUN.md#other-profiles-and-existing-dumps)。
 
 ## 第三步，拍一张照片
 
-完成启动准备并进入安装了 Pillow 的 Python 环境后，可以用仓库内的湖景测试，也可以把图片路径换成自己的照片。
+默认取景是动态灰阶图，拍摄结果为彩条。也可以先关闭模拟器，在同一终端用以下命令加载湖景或自己的照片。
 
 ```sh
-python3 tools/a7r2_scene.py docs/images/a7r2-raw-lake.png \
-  -drive if=sd,format=raw,file=artifacts/card.img
+python tools/a7r2_scene.py docs/images/a7r2-raw-lake.png -M sd-uhs-u3=on
 ```
 
 按 **M** 进入菜单，用方向键和回车确认。设置 3:2、最大尺寸、压缩 RAW + JPEG。按住 **S** 半按快门，再按空格全按，先松开空格后松开 S。等待写卡结束，按 **P** 回放，用左右键翻页。
