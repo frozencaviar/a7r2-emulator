@@ -24,15 +24,15 @@
 | SD 存储 | 4 GiB FAT32 虚拟卡，可选 UHS-I 模式协商到 SDR50，卡片上报 U3，未验证真机写入速度 |
 | 静态照片 | 7952 × 5304 JPEG 和 LibRaw 可解码的压缩 ARW |
 | 照片回放 | 分两次拍摄，退出后重新启动，能在两张照片之间翻页 |
-| [原厂 4K 录像](docs/MOVIES.md#record-a-short-4k-clip) | 启用 Beaune 后，同一次启动连续录制两段 1.44 秒的 4K 25p 彩条短片，原厂软件完成 MP4 封装和写卡。另一次 24 秒录像正常返回待机 |
-| [原厂 4K 回放](docs/MOVIES.md#beaune-playback) | 1.44 秒短片的 36 帧按序显示，FFmpeg 负责重建像素。处理完 48 个静音音频块后，按 **P** 成功返回相册 |
+| [原厂 4K 录像](docs/MOVIES.md#record-a-short-4k-clip) | 启用 Beaune 后，同一次开机连续录制五段 4K 25p 短片。另两次测试分别验证了 24 秒静音录像和两段带立体声的录像 |
+| [原厂 4K 回放](docs/MOVIES.md#replaying-a-dma-refill) | 7.68 秒短片的 192 帧按序显示，256 个音频块全部输出。一档快进和快退均正常关闭，按 **P** 可返回取景 |
 | 可选宿主机录像 | 1080p、4K 编码、独立测试卡写入与屏幕回放，含静音轨 |
 
 真实传感器、完整 ISP 显影和防抖机构运动仍未实现。JPEG 和 RAW 使用同一模拟场景，二者分别生成。照片回放使用文件中的嵌入预览。
 
 ## 第一步，先跑不需要固件的测试
 
-按[构建指南](docs/BUILD.md)准备编译环境。在本目录执行以下命令。共发现 94 项测试，公开环境下 80 项通过、14 项跳过，补齐本地固件和测试素材后 94 项全部通过。部分录像用例需要 Pillow 和支持 MP4 LPCM 的 FFmpeg。
+按[构建指南](docs/BUILD.md)准备编译环境。在本目录执行以下命令。公开环境下 101 项通过，16 项跳过。补齐本地固件、测试素材并重新编译辅助库后，117 项全部通过。部分录像用例需要 Pillow 和支持 MP4 LPCM 的 FFmpeg。
 
 ```sh
 ./setup-qemu.sh
@@ -80,11 +80,13 @@ python tools/a7r2_scene.py docs/images/a7r2-raw-lake.png -M sd-uhs-u3=on
 
 按[运行指南](docs/RUN.md#try-the-4k-recorder-and-player)准备单独的 PAL 测试配置和虚拟卡，选择 XAVC S 4K 25p 100M。按[短片实验步骤](docs/MOVIES.md#record-a-short-4k-clip)分别启动 Beaune 和 QEMU。按 **R** 开始，再按 **R** 停止，等待 REC 消失并完成写卡。测试短片回放时按[回放步骤](docs/MOVIES.md#beaune-playback)重启，按 **P** 选择短片，按 **回车** 播放。
 
-| 播放开始 | 播放超过一秒 |
-| :---: | :---: |
-| ![原厂播放器显示彩条](docs/images/a7r2-pal-play-start.png) | ![彩条移动，计时器显示一秒](docs/images/a7r2-pal-play-end.png) |
+![原厂播放器一档快进和一档快退，右栏为退出后恢复取景](docs/images/a7r2-trick-play.png)
 
-录像测试使用模拟彩条和静音音轨。24 秒录像的 600 帧已在宿主机逐帧验证，机内回放只验证了 36 帧。请保留 `--pcm`，处理完 48 个静音音频块后按 **P**，本次测试已返回相册第 2/2 项。返回取景、重复播放和扬声器输出仍待验证。模拟器运行速度低于实时，尚未验证任意动态场景或持续长录。另一次 25.44 秒录像的文件通过校验，但控制器在关闭时出错。
+按照[变速回放步骤](docs/MOVIES.md#first-speed-fast-forward-and-rewind)启用场同步，播放中按一次 **右** 或 **左**。上图两行分别来自两次冷启动。快进选中第 26、98、170 帧，快退选中第 26、2 帧，帧号从 0 开始。两次均收到正常关闭应答。更高档位、慢放和逐帧操作仍待验证。
+
+启用[共用场景](docs/MOVIES.md#shared-scene-p-skip-and-stereo-audio)后，取景、录像和两种尺寸的缩略图共用图源。`--wav-input` 接受 48 kHz 双声道 PCM16，`--wav-output` 将回放音频写入 WAV。回放使用 FFmpeg 重建画面和 QMP 控制时间，尚未接入宿主机扬声器。[图片序列](docs/MOVIES.md#motion-compensated-image-sequences)使用宿主机 libx264 编码。
+
+24 秒静音录像的 600 帧已在宿主机逐帧验证，原厂连续回放验证了另一段带立体声的 192 帧短片。模拟器运行速度低于实时。一次 25.44 秒录像的文件通过校验，但控制器在关闭时出错。详见[机型对比和验证范围](docs/MOVIE_COMPARISON.md)。
 
 ## 可选的宿主机录像
 
