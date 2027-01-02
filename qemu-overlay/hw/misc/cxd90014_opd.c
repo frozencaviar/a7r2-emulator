@@ -34,6 +34,8 @@
 #include "qemu/osdep.h"
 #include "system/address-spaces.h"
 #include "hw/sysbus.h"
+#include "hw/misc/cxd90014_lens.h"
+#include "hw/misc/a7r2_optics.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "qemu/timer.h"
@@ -66,6 +68,10 @@ struct CxdOpdState {
     uint32_t start_us;
     bool still_grid;
     bool live_grid;
+    A7r2Optics *optics;
+    uint32_t live_metering;
+    uint32_t live_windows;
+    double scale;
     uint32_t live_layout;
     uint32_t live_result;
     QEMUTimer *done;
@@ -105,6 +111,70 @@ static void opd_grid(CxdOpdState *s)
                         MEMTXATTRS_UNSPECIFIED, cells, sizeof(cells));
 }
 
+/* Adapted from Oein 05742f1, imaging/0015. Window 1 is the full frame.
+ * All pointers are offsets in the 7RM2's 1 GiB DDR, including the second
+ * pointer inside the window descriptor. Do not wrap them into MMIO. */
+static double opd_level(CxdOpdState *s, unsigned x0, unsigned x1,
+                        unsigned y0, unsigned y1, unsigned w, unsigned h)
+{
+    unsigned sum = 0;
+
+    if (!s->live_metering || !s->optics) {
+        return 19;
+    }
+    for (unsigned y = 0; y < 8; y++) {
+        for (unsigned x = 0; x < 8; x++) {
+            sum += a7r2_scene_luma(s->optics->source, x0 * 16 + (x1 - x0) * (2*x + 1),
+                                   y0 * 16 + (y1 - y0) * (2*y + 1), w * 16, h * 16);
+        }
+    }
+    return MIN(sum * s->scale / (64 * 118), 16383.0);
+}
+
+static uint32_t opd_level_b(double level)
+{
+    return MIN(level * 853, 0x1ffff);
+}
+
+static void opd_windows(CxdOpdState *s)
+{
+    uint8_t d[0x16c], sums[32] = { 0 };
+    const uint8_t *full = d + 0x92;
+    unsigned fx, fy, right, bottom;
+    uint32_t desc = s->live_windows, out;
+
+    if (!s->live_metering || !desc || desc > 0x40000000u - sizeof(d) ||
+        address_space_read(&address_space_memory, 0x80000000u + desc,
+                           MEMTXATTRS_UNSPECIFIED, d, sizeof(d)) != MEMTX_OK) {
+        return;
+    }
+    out = ldl_le_p(d + 0x160);
+    fx = lduw_le_p(full);
+    fy = lduw_le_p(full + 2);
+    right = lduw_le_p(full + 4) + 1;
+    bottom = lduw_le_p(full + 6) + 1;
+    if (!out || out > 0x40000000u - 0x10 - sizeof(sums) ||
+        right <= fx || bottom <= fy) {
+        return;
+    }
+    for (unsigned i = 0; i < 8; i++) {
+        const uint8_t *p = d + 0x8a + 8 * i;
+        unsigned x0 = lduw_le_p(p), y0 = lduw_le_p(p + 2);
+        unsigned x1 = lduw_le_p(p + 4) + 1, y1 = lduw_le_p(p + 6) + 1;
+
+        if (x1 > x0 && y1 > y0 && x0 >= fx && y0 >= fy &&
+            x1 <= right && y1 <= bottom) {
+            double level = opd_level(s, x0 - fx, x1 - fx, y0 - fy, y1 - fy,
+                                     right - fx, bottom - fy);
+            uint64_t n = (uint64_t)(x1 - x0) * (y1 - y0) / 4;
+            /* 113 is the A5000 calibration assumption. */
+            stl_le_p(sums + 4 * i, MIN(opd_level_b(level) * n / 113, UINT32_MAX));
+        }
+    }
+    address_space_write(&address_space_memory, 0x80000010u + out,
+                        MEMTXATTRS_UNSPECIFIED, sums, sizeof(sums));
+}
+
 /*
  * Live metering uses a different destination from the still record.
  * Compare Oein/a5000-emulator 05742f1, cxd90014_opd.c. On ILCE-7RM2
@@ -134,14 +204,16 @@ static void opd_live_grid(CxdOpdState *s)
             uint8_t *cell = data + (y * OPD_COLS + x) * 12;
             unsigned count;
 
-            if (w <= 0 || h <= 0) {
+            if (w <= 0 || h <= 0 || edges[x + 1] > edges[OPD_COLS] ||
+                rows[y + 1] > rows[OPD_ROWS]) {
                 return;
             }
-            /* Approximate each tile as 8x8 samples at a fixed grey level. */
+            double level = opd_level(s, edges[x], edges[x + 1], rows[y],
+                                     rows[y + 1], edges[OPD_COLS], rows[OPD_ROWS]);
             count = MIN(w * h * 64, UINT16_MAX);
             stw_le_p(cell, count);
-            stl_le_p(cell + 4, count * 19);
-            stl_le_p(cell + 8, 19 * 853);
+            stl_le_p(cell + 4, count * level);
+            stl_le_p(cell + 8, opd_level_b(level));
         }
     }
     stw_le_p(data + OPD_KIND, 0x1000);
@@ -162,8 +234,17 @@ static void opd_done(void *opaque)
     }
     if (s->still_grid && units == 0xf) {
         opd_grid(s);
-    } else if (s->live_grid && units == 0xb && s->live_result) {
-        opd_live_grid(s);
+    } else if (units == 0xb) {
+        /* 40 is the reference illuminance for the synthetic scene.
+         * Meter the original samples to avoid feeding the LUT back into AE. */
+        if (s->optics && s->optics->develop && s->live_result) {
+            a7r2_develop_exposure(s->optics->still,
+                                  s->live_metering ? s->scale / 40.0 : 1.0);
+        }
+        if (s->live_grid || s->live_metering) {
+            opd_windows(s);
+            opd_live_grid(s);
+        }
     }
     R(OPD_CTRL) &= ~OPD_START;
     trace_cxd_opd_done(units);
@@ -231,6 +312,12 @@ static void opd_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         if (!was && (R(w) & OPD_START)) {
             /* The next frame may use the other layout before completion. */
             s->live_layout = R(OPD_LAYOUT);
+            s->live_windows = R(OPD_MODE) == 0 ? R(0x108c) : 0;
+            if (s->optics && s->live_metering) {
+                DeviceState *lens = s->optics->lens;
+                s->scale = s->live_metering * a7r2_sensor_exposure(s->optics->sensor)
+                           * (lens ? a5k_lens_transmission(lens) : 1.0);
+            }
             s->live_result = R(OPD_MODE) == 0 ? R(OPD_RESULT) : 0;
             trace_cxd_opd_start(R(w), R(0x108), R(0x148), R(0x208),
                                 R(0x308));
@@ -259,9 +346,14 @@ static void opd_reset(DeviceState *dev)
     CxdOpdState *s = CXD_OPD(dev);
 
     memset(s->r, 0, sizeof(s->r));
-    s->live_layout = s->live_result = 0;
+    s->live_windows = s->live_layout = s->live_result = 0;
     timer_del(s->done);
     opd_update(s);
+}
+
+void a7r2_opd_set_optics(DeviceState *dev, A7r2Optics *optics)
+{
+    CXD_OPD(dev)->optics = optics;
 }
 
 static void opd_init(Object *obj)
@@ -275,11 +367,14 @@ static void opd_init(Object *obj)
         sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[k]);
     }
     s->done = timer_new_ns(QEMU_CLOCK_VIRTUAL, opd_done, s);
+    object_property_add_uint32_ptr(obj, "x-live-metering", &s->live_metering,
+                                   OBJ_PROP_FLAG_READWRITE);
 }
 
 static const Property opd_props[] = {
     DEFINE_PROP_BOOL("still-grid", CxdOpdState, still_grid, false),
     DEFINE_PROP_BOOL("live-grid", CxdOpdState, live_grid, false),
+    DEFINE_PROP_UINT32("live-metering", CxdOpdState, live_metering, 0),
     DEFINE_PROP_UINT64("base", CxdOpdState, base, 0xF3030000), /* log */
     /* hypothesis: completion delay, see header */
     DEFINE_PROP_UINT32("start-us", CxdOpdState, start_us, 1000),
@@ -301,8 +396,144 @@ static const TypeInfo opd_info = {
     .class_init = opd_class_init,
 };
 
+/* Contrast model ported from Oein/a5000-emulator 05742f1 (GPL-2.0). */
+/*
+ * Contrast evaluation registers 0xF3021000..0xF3021357: nine windows of each
+ * of three kinds (docs/RE/focus/0003).  Every window has a single-peak curve
+ * over the lens position.  Word scale and meaning: [H].
+ *
+ * The scene is one flat subject, or with x-split two: x-subject left of that
+ * percentage of the evaluated width and x-subject-right beyond it.  The body
+ * programs the window rectangles at 0xF3020850 (docs/RE/focus/0004 section
+ * 3.2), start in bits 29:16 and end in bits 13:0.  Not flipped [H].
+ */
+#define TYPE_CXD_AFE "cxd90014-afe"
+OBJECT_DECLARE_SIMPLE_TYPE(CxdAfeState, CXD_AFE)
+
+#define AFE_SIZE    0x358
+#define AFE_FLOOR   0x400
+#define AFE_PEAK    0x10000
+#define AFE_RECTS   0xF3020850
+
+struct CxdAfeState {
+    SysBusDevice parent_obj;
+    MemoryRegion mr;
+    DeviceState *lens;
+    uint32_t subject;           /* focus position of the sharp image */
+    uint32_t subject_right, split;
+};
+
+/* Word index inside its window, or -1 for the global and tail words. */
+static int afe_window_word(hwaddr off)
+{
+    if (off >= 0x250 && off < 0x34c) {
+        return (off - 0x250) % 0x1c / 4;
+    }
+    if (off >= 0x10 && off < 0x250) {
+        unsigned w = (off - 0x10) % 0xc0 / 4;
+
+        return w < 18 ? w % 6 : (w - 18) % 10;
+    }
+    return -1;
+}
+
+static uint32_t afe_rect(hwaddr off)
+{
+    return address_space_ldl_le(&address_space_memory, AFE_RECTS + off,
+                                MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+/* Horizontal range of the window that owns a contrast word. */
+static uint32_t afe_window_x(hwaddr off)
+{
+    unsigned w, group;
+
+    if (off >= 0x250) {
+        return afe_rect(0x7c + (off - 0x250) / 0x1c * 8);       /* kind C */
+    }
+    group = (off - 0x10) / 0xc0 * 3;
+    w = (off - 0x10) % 0xc0 / 4;
+    return w < 18 ? afe_rect(0x0c + (group + w / 6) * 8) :      /* kind A */
+                    afe_rect(0x50 + (group + (w - 18) / 10) * 4);
+}
+
+/* Share of a window that lies on the left subject. */
+static double afe_left(CxdAfeState *s, hwaddr off)
+{
+    uint32_t full = afe_rect(4), x = afe_window_x(off);
+    int first = extract32(full, 16, 14), last = extract32(full, 0, 14);
+    int from = extract32(x, 16, 14), to = extract32(x, 0, 14);
+
+    if (!s->split || last <= first || to <= from) {
+        return 1.0;
+    }
+    return CLAMP((first + (last - first) * (double)s->split / 100 - from) /
+                 (to - from), 0.0, 1.0);
+}
+
+static uint64_t afe_read(void *opaque, hwaddr off, unsigned size)
+{
+    CxdAfeState *s = opaque;
+    int w = afe_window_word(off);
+
+    if (!s->lens || w < 0 || w > 5) {
+        return 0;
+    }
+    if (off == 0x10) {
+        qemu_log_mask(LOG_UNIMP, "cxd90014-afe: contrast read t=%" PRId64
+                      " ms\n", qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+    }
+    if (w > 3) {
+        return AFE_FLOOR;
+    }
+    double left = afe_left(s, off);
+
+    return AFE_FLOOR + AFE_PEAK *
+           (left * a5k_lens_contrast(s->lens, s->subject) +
+            (1.0 - left) * a5k_lens_contrast(s->lens, s->subject_right));
+}
+
+static void afe_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+{
+    qemu_log_mask(LOG_UNIMP, "cxd90014-afe: wr 0x%" HWADDR_PRIx " = 0x%"
+                  PRIx64 "\n", off, v);
+}
+
+static const MemoryRegionOps afe_ops = {
+    .read = afe_read,
+    .write = afe_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void afe_init(Object *obj)
+{
+    CxdAfeState *s = CXD_AFE(obj);
+
+    memory_region_init_io(&s->mr, obj, &afe_ops, s, TYPE_CXD_AFE, AFE_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mr);
+    s->subject = s->subject_right = 0x4400;
+    object_property_add_link(obj, "lens", "a5k-lens", (Object **)&s->lens,
+                             object_property_allow_set_link,
+                             OBJ_PROP_LINK_STRONG);
+    object_property_add_uint32_ptr(obj, "x-subject", &s->subject,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "x-subject-right", &s->subject_right,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "x-split", &s->split,
+                                   OBJ_PROP_FLAG_READWRITE);
+}
+
+static const TypeInfo afe_info = {
+    .name = TYPE_CXD_AFE,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(CxdAfeState),
+    .instance_init = afe_init,
+};
+
 static void opd_register(void)
 {
+    type_register_static(&afe_info);
     type_register_static(&opd_info);
 }
 type_init(opd_register)

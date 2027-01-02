@@ -23,7 +23,9 @@ The `sony-a7r2` machine models the CXD90014 (BIONZ X) platform. Sony's 4.01 firm
 | Feature | Verified behavior and limits |
 | --- | --- |
 | **Boot and menus** | Boot from the official updater, navigate Sony's menus and change settings. The US and Simplified Chinese profiles both work. |
-| **Live view** | View a moving grayscale ramp or a local image in grayscale beneath the camera UI. |
+| **[Colour and exposure](docs/OPTICS.md#metering-and-exposure)** | Enable colour live view and JPEG development with simulated exposure feedback, white balance, a colour matrix and a 96-point tone curve. Grayscale preview remains available. |
+| **[E-mount focus](docs/OPTICS.md)** | Drive a simulated lens in AF-S, AF-C, DMF and MF. The firmware uses contrast statistics. Continuous focus can oscillate and magnification stays centred. |
+| **[Phase detection](docs/PDAF.md)** | The firmware accepts optional local calibration and can display the phase area. No valid phase frame or phase-driven focus move has been observed. |
 | **Shutter (SIO3)** | Half-press and full-press trigger the firmware's exposure and readout sequence with simulated sensor data. |
 | **In-body image stabilization (IBIS, SIO4)** | The emulator replies to startup and mode commands. It does not run the IBIS controller firmware or simulate sensor movement. |
 | **SD storage** | The firmware creates a media database on a 4 GiB FAT32 card. Optional UHS-I mode negotiates SDR50. The card advertises U3. Actual write speed is unverified. |
@@ -39,7 +41,8 @@ The `sony-a7r2` machine models the CXD90014 (BIONZ X) platform. Sony's 4.01 firm
 
 | Goal | What you need | Guide |
 | --- | --- | --- |
-| Build and run the suite | 117 tests discovered, 16 require local inputs in the tested setup | [Build without firmware](docs/BUILD.md) |
+| Build and run the suite | No camera files needed for the default checks | [Build without firmware](docs/BUILD.md) |
+| Try a virtual lens | A prepared updater profile and QMP | [Focus, exposure and colour](docs/OPTICS.md#run-the-fixture) |
 | Boot the camera | Your copy of the 4.01 Windows update | [Prepare a virtual camera](docs/RUN.md) |
 | Test RAW, JPEG and playback | The included card builder | [Capture and verify](docs/RUN.md#start-with-a-disposable-card) |
 | Review the hardware models | Source, test cases and evidence | [Model boundaries](STATUS.md) · [Front end](docs/reference/RE_FRONTEND.md) |
@@ -76,6 +79,24 @@ Press **Enter** to create the media database. Open **M → Quality → RAW & JPE
 | First boot with a blank card | Live view after setup |
 | :---: | :---: |
 | ![Sony database creation prompt](docs/images/a7r2-updater-first-boot.png) | ![Sony live view with simulated luminance ramp](docs/images/a7r2-updater-live.png) |
+
+## Focus and live view
+
+[Try the 35 mm lens](docs/OPTICS.md#run-the-fixture) with the updater alone.
+Half-press the shutter, move the simulated subject or turn the focus ring.
+Use [live metering](docs/OPTICS.md#metering-and-exposure) to see the camera
+adjust to a change in light.
+
+| Contrast AF | DMF at 8.1× |
+| :---: | :---: |
+| ![Green focus boxes on the colour target](docs/images/a7r2-af-s-lock.png) | ![Magnified DMF preview](docs/images/a7r2-dmf-81.png) |
+
+**What changes when the lens ID changes?** In a separate test with private
+calibration we kept the reported focal length and aperture fixed. Only the
+lens ID changed. The firmware drew the large outline on the right when
+it found a matching profile. [See the display controls and phase trace](docs/PDAF.md#lens-id-and-the-area-display).
+
+![Phase area display at 28 mm F3.5 with simulated lens IDs 0x8030 and 0x801A](docs/images/a7r2-phase-id-only.png)
 
 ## Movie experiments
 

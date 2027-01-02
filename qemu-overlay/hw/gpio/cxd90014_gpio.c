@@ -78,7 +78,11 @@ static void pulse(GpioState *s, int port, int pin)
         n = 17 + pin;               /* irq[17..23] */
     }
     if (n >= 0) {
-        /* hold the line 1 ms so a level-configured GIC input sees it */
+        /* P0.5 can echo two lens edges inside a single 1 ms hold.
+         * Reassert IRQ 126 on the second edge (Oein 05742f1). */
+        if (port == 0 && pin == 5) {
+            qemu_set_irq(s->irq[n], 0);
+        }
         qemu_set_irq(s->irq[n], 1);
         timer_mod(s->drop[n], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
     }

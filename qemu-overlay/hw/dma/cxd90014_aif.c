@@ -55,6 +55,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/misc/a7r2_optics.h"
 #include "qemu/cutils.h"
 #include "hw/sysbus.h"
 #include "hw/dma/cxd90014_aif.h"
@@ -90,6 +91,8 @@ struct AifState {
     qemu_irq done_out;              /* "done": pulse per group completion */
     /* debug live-view source (see header) */
     char *lv_source;
+    A7r2Optics *optics;
+    bool develop;
     int32_t lv_ch;
     uint32_t lv_ram_size;
     bool m2m;
@@ -192,12 +195,43 @@ static void aif_lv_inject(AifState *s, int k)
     g_autofree uint8_t *row = g_malloc(sz);
     uint64_t addr = 0x80000000ull + a;
     uint32_t y = 0;
+    A7r2Preview *frame = NULL;
+
+    /* 4.01 programs a luma-only surface. Retain colour alongside this
+     * exact frame instead of writing a guessed second plane into DDR. */
+    if (s->optics && s->optics->develop && lines == cnt[0] &&
+        sz <= 2048 && lines <= 1536 && ofs[0] >= 0 &&
+        !(s->scene && s->scene->current)) {
+        A7r2Optics *o = s->optics;
+        for (unsigned i = 0; i < ARRAY_SIZE(o->frames); i++) {
+            if (o->frames[i].base == addr) {
+                frame = &o->frames[i];
+                break;
+            }
+        }
+        if (!frame) {
+            frame = &o->frames[o->next++ % ARRAY_SIZE(o->frames)];
+        }
+        frame->base = addr;
+        frame->width = sz;
+        frame->height = lines;
+        frame->pitch = sz + ofs[0];
+        frame->rgb = g_renew(uint32_t, frame->rgb, sz * lines);
+        a7r2_develop_prepare(o->still);
+    }
     for (uint32_t i3 = 0; i3 < cnt[3]; i3++) {
         for (uint32_t i2 = 0; i2 < cnt[2]; i2++) {
             for (uint32_t i1 = 0; i1 < cnt[1]; i1++) {
                 for (uint32_t i0 = 0; i0 < cnt[0]; i0++, y++) {
                     for (uint32_t x = 0; x < sz; x++) {
-                        row[x] = lv_sample(s, x, y, sz, lines, s->lv_frame);
+                        if (frame) {
+                            uint32_t rgb = a7r2_still_sample(s->optics->still,
+                                                            x, y, sz, lines, true);
+                            frame->rgb[y * sz + x] = rgb;
+                            row[x] = a7r2_luma(rgb);
+                        } else {
+                            row[x] = lv_sample(s, x, y, sz, lines, s->lv_frame);
+                        }
                     }
                     address_space_write(&address_space_memory, addr,
                                         MEMTXATTRS_UNSPECIFIED, row, sz);
@@ -210,6 +244,49 @@ static void aif_lv_inject(AifState *s, int k)
         addr += (int64_t)ofs[3];
     }
     s->lv_frame++;
+}
+
+void a7r2_aif_set_optics(DeviceState *dev, A7r2Optics *optics)
+{
+    CXD_AIF(dev)->optics = optics;
+}
+
+/* ILCE-7RM2 APS-C MF assist switches RC output to ch1 and leaves the
+ * last complete ch3 surface on screen. Return the measured UI factor
+ * in tenths. Keep unobserved geometries at unity. */
+unsigned a7r2_preview_zoom10(DeviceState *dev)
+{
+    AifState *s = CXD_AIF(dev);
+    uint32_t width = R(CH(0) + 0x24), last = R(CH(0) + 0x2c);
+
+    if (R(8) == 0xf0f0 && R(CH(1) + 0x24) == 1024 &&
+        R(CH(1) + 0x2c) == last) {
+        if (width == 0x420 && last == 0x15f) {
+            return 33;
+        }
+        if (width == 0x4f8 && last == 0x1a7) {
+            return 81;
+        }
+    }
+    return 10;
+}
+
+uint8_t a7r2_scene_luma(DeviceState *dev, unsigned x, unsigned y,
+                        unsigned w, unsigned h)
+{
+    if (!dev || !w || !h || x >= w || y >= h) {
+        return 118;
+    }
+    AifState *s = CXD_AIF(dev);
+
+    if (s->optics && s->optics->develop && !(s->scene && s->scene->current)) {
+        return a7r2_luma(a7r2_still_sample(s->optics->still, x, y, w, h, false));
+    }
+    if (s->lv_mode == LV_NONE ||
+        (s->lv_mode == LV_FILE && !s->lv_img)) {
+        return 118;
+    }
+    return lv_sample(s, x, y, w, h, s->lv_frame ? s->lv_frame - 1 : 0);
 }
 
 /*
@@ -507,7 +584,8 @@ static void aif_complete(AifState *s)
     }
     aif_m2m(s);
     aif_rc_consume(s);
-    if (s->lv_mode != LV_NONE && s->lv_ch >= 0 && s->lv_ch < s->nch &&
+    if ((s->lv_mode != LV_NONE || (s->optics && s->optics->develop)) &&
+        s->lv_ch >= 0 && s->lv_ch < s->nch &&
         (s->busy & (1u << s->lv_ch))) {
         /* chroma is not invented: report a second write channel (ch25 =
          * nibble 1 of the RC group, never started in live view) once */
@@ -615,6 +693,17 @@ static const MemoryRegionOps aif_ops = {
 static void aif_reset(DeviceState *dev)
 {
     AifState *s = CXD_AIF(dev);
+    if (s->optics) {
+        for (unsigned i = 0; i < ARRAY_SIZE(s->optics->frames); i++) {
+            A7r2Preview *frame = &s->optics->frames[i];
+            g_clear_pointer(&frame->rgb, g_free);
+            frame->base = 0;
+        }
+        s->optics->next = 0;
+        if (s->optics->develop) {
+            a7r2_develop_exposure(s->optics->still, 1.0);
+        }
+    }
     memset(s->r, 0, sizeof(s->r));
     s->busy = 0;
     timer_del(s->done);
@@ -700,6 +789,14 @@ static void aif_realize(DeviceState *dev, Error **errp)
         return;
     }
     s->lv_mode = LV_NONE;
+    if (s->optics && s->develop) {
+        if (!s->optics->still) {
+            error_setg(errp, "develop requires still-capture=on");
+            return;
+        }
+        s->optics->develop = true;
+        a7r2_develop_enable(s->optics->still);
+    }
     if (s->lv_source && *s->lv_source) {
         const char *path;
         if (!strcmp(s->lv_source, "bars")) {
@@ -743,6 +840,7 @@ static const Property aif_props[] = {
     DEFINE_PROP_BOOL("m2m", AifState, m2m, false),
     /* debug, not hardware: live-view frame source (see header) */
     DEFINE_PROP_STRING("lv-source", AifState, lv_source),
+    DEFINE_PROP_BOOL("develop", AifState, develop, false),
     DEFINE_PROP_UINT32("lv-ram-size", AifState, lv_ram_size, 0x20000000),
     DEFINE_PROP_INT32("lv-ch", AifState, lv_ch, -1),  /* set by the board */
 };

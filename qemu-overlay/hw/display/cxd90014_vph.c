@@ -37,6 +37,7 @@
 #include "hw/qdev-properties-system.h"
 #include "chardev/char-fe.h"
 #include "hw/display/cxd90014_movie.h"
+#include "hw/misc/a7r2_optics.h"
 #include "qemu/timer.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
@@ -77,6 +78,7 @@ struct VphState {
     /* engine frame CPU barrier (docs/RE_ENGINE_OOPS.md §5.1) */
     bool cpu_sync;
     bool uyvy_by_shape;
+    A7r2Optics *optics;
     CharBackend movie;
     uint8_t *movie_rx, *movie_panel;
     size_t movie_used;
@@ -300,6 +302,11 @@ static void vph_tick(void *opaque)
  * OSD is scaled to the line size (osd_scale) [? the line resizer at +0x6500
  * is not decoded, nearest-neighbour full-frame here].
  */
+void a7r2_vph_set_optics(DeviceState *dev, A7r2Optics *optics)
+{
+    CXD_VPH(dev)->optics = optics;
+}
+
 static void vph_compose(VphState *s, uint32_t *dst, uint32_t W, uint32_t H,
                         bool yuv_on, int ky, int ko, unsigned bpp,
                         bool osd_scale)
@@ -329,7 +336,12 @@ static void vph_compose(VphState *s, uint32_t *dst, uint32_t W, uint32_t H,
              * the active image to the panel, preserving its aspect ratio. */
             bool preview = s->uyvy_by_shape && ky == 0 && pitch == 3840 &&
                            lb == 1792 && lines == 1080 && R(0x420) == 0x04380380;
-            bool packed = s->uyvy_by_shape && !(lb & 3) && lb * 5 > lines * 12;
+            /* During AF, 4.01 temporarily shortens ch26 and ch51 together
+             * to 382 lines. This is still the same luma-only surface. */
+            bool af_luma = ky == 0 && lb == 1024 && pitch == 1152 &&
+                           lines == 382 && R(0x420) == 0x017e0400;
+            bool packed = s->uyvy_by_shape && !af_luma && !(lb & 3) &&
+                          lb * 5 > lines * 12;
             /* Split APL monitor, two 0x780-byte halves per line. */
             bool movie = s->uyvy_by_shape && ky == 0 && pitch == 3840 &&
                          lb == 1984 && lines == 540 && R(0x420) == 0x021c07c0;
@@ -347,9 +359,26 @@ static void vph_compose(VphState *s, uint32_t *dst, uint32_t W, uint32_t H,
                 height = MIN(H, (W * lines + lb / 4) / (lb / 2));
             }
             g_autofree uint8_t *row = g_malloc(lb);
+            const uint32_t *rgb = NULL;
+            if (s->optics && s->optics->develop && !packed && ky == 0) {
+                for (unsigned i = 0; i < ARRAY_SIZE(s->optics->frames); i++) {
+                    A7r2Preview *f = &s->optics->frames[i];
+                    if (f->base == base && f->width == lb &&
+                        f->height == lines && f->pitch == pitch) {
+                        rgb = f->rgb;
+                        break;
+                    }
+                }
+            }
+            /* 4.01 freezes ch3 while the MF assist uses a different
+             * resize channel. Approximate a centred panel crop, leaving
+             * the original OSD and non-live surfaces at their own scale. */
+            unsigned zoom10 = rgb && lb == 1024 && lines == 684 && pitch == 1152 ?
+                              a7r2_preview_zoom10(s->optics->source) : 10;
             for (uint32_t dy = 0; dy < height; dy++) {
                 uint32_t y = dy + (H - height) / 2;
                 uint32_t sy = (uint64_t)dy * lines / height;
+                sy = (sy * 10 + lines * (zoom10 - 10) / 2) / zoom10;
                 address_space_read(&address_space_memory,
                                    base + (uint64_t)sy * pitch,
                                    MEMTXATTRS_UNSPECIFIED, row, lb);
@@ -367,8 +396,12 @@ static void vph_compose(VphState *s, uint32_t *dst, uint32_t W, uint32_t H,
                             0xff000000u | (r << 16) | (g << 8) | b : 0xff000000u;
                         continue;
                     }
-                    uint8_t l = row[(uint64_t)x * lb / W];
-                    dst[y * W + x] = 0xff000000u | l << 16 | l << 8 | l;
+                    unsigned sx = (uint64_t)x * lb / W;
+                    sx = (sx * 10 + lb * (zoom10 - 10) / 2) / zoom10;
+                    uint8_t l = row[sx];
+                    uint32_t c = rgb ? rgb[sy * lb + sx] : 0;
+                    dst[y * W + x] = rgb && a7r2_luma(c) == l ? c :
+                                     0xff000000u | l << 16 | l << 8 | l;
                 }
             }
         }

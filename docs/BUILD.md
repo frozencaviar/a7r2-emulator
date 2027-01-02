@@ -27,7 +27,12 @@ python3 -B -m unittest discover -s tests
 
 Setup accepts a fresh checkout of QEMU `v10.1.0` at `f8b2f64e2336a28bf0d50b6ef8a7d8c013e9bcf3` or clones that tag into `qemu/`. It applies the A5000 base patch, then the A7R II patch, and copies `qemu-overlay/` into the tree. Use a dedicated checkout. The patches change shared QEMU code including ARM, SD and the host UI. The A5000 board builds as a dependency of this patch layout. Only `sony-a7r2` is tested here.
 
-On Apple Silicon, the incremental QEMU 10.1.0 build discovered 117 tests. The public run passed 101 and skipped 16 that require local inputs. The extended run passed all 117 with the private fixtures and rebuilt helper. Use `-v` to see why a test skipped. The exact count depends on the installed tools and fixtures.
+The optics release was built from a clean QEMU 10.1.0 checkout on Apple Silicon.
+Of 129 tests, 113 passed and 16 skipped for missing local inputs.
+Use `-v` to see why a test skipped. The count depends on installed tools
+and local fixtures. The [optics checks](OPTICS.md#prior-work-and-regression-checks)
+cover contrast, metering, white balance and the tone curve. The optional
+[Scanless replay](PDAF.md#offline-checks) requires your own 4.01 image and Unicorn.
 
 - Install Pillow, ffprobe and FFmpeg with libx264, lavfi and MP4 LPCM support for the host movie checks.
 - Install NumPy and OpenCV for the optional [motion cost experiment](MOVIES.md#motion-costs-and-firmware-accounting). Rebuild the native callback helper after updating. Its shared state layout has changed.

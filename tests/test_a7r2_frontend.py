@@ -51,12 +51,15 @@ class Board(unittest.TestCase):
     def run_bus(self, commands, submicro=False, still=False, source=None, audio=False,
                 uhs=False, pcm=False, card=False, movie_luma=False, zoom_idle=False,
                 live_grid=False, pcie=False, beaune=False, peer=None,
-                syshs=False, subcount=False, irq_events=None):
+                syshs=False, subcount=False, irq_events=None, metering=0,
+                develop=False, lens=False):
         # qtest drives virtual time. No TCG CPUs are running to ack the VD gate.
         with tempfile.TemporaryDirectory() as tmp:
             kernel = Path(tmp) / "empty"
             kernel.write_bytes(bytes(4096))
             machine = "sony-a7r2,research-hle=on"
+            if lens:
+                machine += ",lens=ekit"
             if uhs:
                 machine += ",sd-uhs-u3=on"
             if pcm:
@@ -89,6 +92,14 @@ class Board(unittest.TestCase):
                 args += ["-global", "cxd90014-sa.zoom-idle=on"]
             if live_grid:
                 args += ["-global", "cxd90014-opd.live-grid=on"]
+            if metering:
+                args += ["-global", f"cxd90014-opd.live-metering={metering}"]
+            if develop:
+                args += ["-global", "cxd90014-aif.develop=on"]
+            if lens:
+                args += ["-global", "a5k-lens.aperture=350",
+                         "-global", "a5k-lens.focal-length=28",
+                         "-global", "a5k-lens.autofocus=on"]
             if syshs:
                 args += ["-global", "cxd90014-vph.syshs-frame-pulse=on"]
             if subcount:
@@ -402,6 +413,109 @@ class Board(unittest.TestCase):
 
         for enabled in (False, True):
             self.run_bus(sequence(enabled), still=True, live_grid=enabled)
+
+    def test_afe_contrast_windows(self):
+        base = 0xf3021000
+        # Initial focus 0x4700, subject 0x4400, Lorentzian width 384.
+        peak = 1024 + 65536 // 5
+        for lens in (False, True):
+            self.run_bus([read(base, 0), read(base + 0x10, peak if lens else 0),
+                          read(base + 0x20, 1024 if lens else 0),
+                          read(base + 0x58, peak if lens else 0),
+                          read(base + 0x250, peak if lens else 0),
+                          read(base + 0x34c, 0)], lens=lens)
+
+    def test_live_metering(self):
+        desc, grid, win, out = 0x10100000, 0x10200000, 0x10300000, 0x10400000
+        ram = 0x80000000
+
+        def sample(level):
+            yield write(0xf303000c, 2)
+            yield step(1000000)
+            yield read(ram + grid + 4, 64 * level)
+            yield read(ram + grid + 98 * 12 + 8, level * 853)
+            for i in range(8):
+                yield read(ram + out + 16 + 4 * i, level * 853 * (8 if i == 1 else i + 1))
+            # Post-metering live view must respond to the delayed shutter.
+            rc = 0xf3881380
+            yield write(rc + 0x20, 0x38f34000)
+            yield write(rc + 0x24, 4)
+            yield write(rc + 0x2c, 3)
+            yield write(rc, 1)
+            yield step(2000000)
+            yield read(0xb8f34000, (118 if level == 40 else 85) * 0x01010101)
+
+        def sequence():
+            for off in (0x108, 0x148, 0x308):
+                yield write(0xf3030000 + off, 0xff)
+            yield write(0xf3031098, desc)
+            yield write(0xf303109c, grid)
+            yield write(0xf303108c, win)
+            for i, edge in enumerate([*range(12), *range(10)]):
+                yield f"writeb {ram + desc + 16 + i:#x} {edge}", None
+            # Full window (index 1) contains all 8 rectangles.
+            for i in range(8):
+                width, height = 113, 32 if i == 1 else 4 * (i + 1)
+                yield write(ram + win + 0x8e + i * 8, (height - 1) << 16 | (width - 1))
+            yield write(ram + win + 0x160, out)
+            yield write(ram + out + 12, 0xfeedbeef)
+            yield write(ram + out + 48, 0x12345678)
+            yield from sample(40)
+            packet = bytearray(38)
+            packet[:8] = bytes.fromhex("81 70 81 00 00 8c 00 10")
+            struct.pack_into("<H", packet, 12, 750)
+            struct.pack_into("<H", packet, 36, 0x916)
+            for i, b in enumerate(packet):
+                yield write(P2S + 0x340 + i * 4, b)
+            for expected in [40, 40, 20]:
+                yield write(P2S + 0x908, 1)
+                yield step(50000)
+                yield from sample(expected)
+            yield read(ram + out + 12, 0xfeedbeef)
+            yield read(ram + out + 48, 0x12345678)
+            yield write(ram + win + 0x160, 0x3ffffff0)
+            yield write(0xc0000000, 0xabcdef01)
+            yield write(0xf303000c, 2)
+            yield step(1000000)
+            yield read(0xc0000000, 0xabcdef01)
+
+        self.run_bus(sequence(), still=True, develop=True, lens=True, metering=40,
+                     source=b"P5\n4 4\n255\n" + bytes([118]) * 16)
+
+    def test_isp_development(self):
+        rc = 0xf3881380
+        def frame(value):
+            yield write(rc, 1)
+            yield step(2000000)
+            yield read(0xb8f34000, value * 0x01010101)
+            yield read(0xb8f34004, 0)
+
+        def sequence():
+            yield write(rc + 0x20, 0x38f34000)
+            yield write(rc + 0x24, 4)
+            yield write(rc + 0x28, 4)
+            yield write(rc + 0x2c, 3)
+            yield from frame(128)  # unconfigured LUT -> sRGB
+            x = 0
+            for i in range(96):
+                x += 8 if i < 32 else 16 << (i // 16 - 2)
+                yield write(0xf3015300 + 4 * i, min(1023, x // 4))
+            yield from frame(55)  # linear 128/255 sRGB
+            for i, v in enumerate([1122, 256, 679]):
+                yield write(0xf3011900 + 4 * i, v)
+            yield from frame(72)
+            for i, v in enumerate([0, 1024, 0, 1024, 0, 0, 0, 0, 1024]):
+                yield write(0xf301550c + 4 * i, v)
+            yield from frame(87)
+            yield write(0xf3015304, 0)  # decreasing LUT invalidates the whole curve
+            yield write(0xf3011900, 561)
+            yield from frame(128)
+            yield write(0xf3015304, 4)
+            yield write(0xf3015300 + 95 * 4, 1024)
+            yield from frame(128)
+
+        self.run_bus(sequence(), still=True, develop=True,
+                     source=b"P6\n4 4\n255\n" + bytes([128]) * 48)
 
     def test_opd_live_grid_rejects_invalid_jobs(self):
         def sequence():
@@ -1085,6 +1199,15 @@ class Board(unittest.TestCase):
                     self.assertGreater(len(set(data)), 10)
 
         self.run_bus(commands(), still=True)
+        baseline = bytes(data)
+        data.clear()
+        # Start with a JPEG before any live preview and shift the red gain.
+        def developed():
+            for i, value in enumerate((200, 256, 679)):
+                yield write(0xf3011900 + i * 4, value)
+            yield from commands()
+        self.run_bus(developed(), still=True, develop=True)
+        self.assertNotEqual(baseline, bytes(data))
 
     def test_movie_preview_geometry(self):
         # 4.01 sends both movie JPEG requests on SA1. Width is in MCUs.
@@ -1209,6 +1332,10 @@ class Board(unittest.TestCase):
                 read(base - 4, 0xabcdef01)]
         self.run_bus(ops, still=True)
         # A different, constant red source: only even rows / even pixels light up.
+        # The same gain change must leave the compressed sensor samples alone.
+        wb = [write(0xf3011900 + i * 4, v) for i, v in enumerate((200, 256, 679))]
+        self.run_bus(wb + first + [block(0, 0, 1768), block(3, 0, 1768)],
+                     still=True, develop=True)
         self.run_bus(first + [block(0, 0, 1768), block(0, 16, 256),
                               block(3, 0, 256), block(3, 16, 256)],
                      still=True, source=b"P6\n# red\n1 1\n255\n\xbf\0\0")

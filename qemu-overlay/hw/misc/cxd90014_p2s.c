@@ -29,6 +29,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/misc/a7r2_optics.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
@@ -53,6 +54,7 @@ struct P2SState {
     uint32_t status;                /* 0x904 */
     bool busy;                      /* 0x908 bit0 */
     bool dfe;
+    uint32_t exposure[3]; /* per mille relative to the live reference */
     unsigned kick_step;
     QEMUTimer *done;
     qemu_irq irq;
@@ -82,8 +84,46 @@ static void p2s_done(void *opaque)
     p2s_update(s);
 }
 
+/* 4.01 DFE0 writes 81 70 81 00 00, then a contiguous IMX251 bank.
+ * The observed 1/60 plateau is SHR=751 in the 1500-line mode.
+ * The crop mode, gain law and readout delay are model approximations.
+ * Ignore short config transfers and the other two packets in the pass. */
+static void p2s_exposure_packet(P2SState *s)
+{
+    uint8_t b[38];
+    unsigned frame, shutter, gain;
+
+    for (unsigned i = 0; i < sizeof(b); i++) {
+        b[i] = R(0x340 + 4 * i);
+    }
+    if (memcmp(b, "\x81\x70\x81\x00\x00", 5) ||
+        (b[5] != 0x6c && b[5] != 0x8c) || b[6] > 1 || b[7] != 0x10) {
+        return;
+    }
+    frame = b[6] ? 1300 : 1500;
+    shutter = lduw_le_p(b + 12);
+    gain = lduw_le_p(b + 36) & 0xfff;
+    if (shutter >= frame || gain > 0xfc0 || b[8] > 15) {
+        return;
+    }
+    /* Normalize the observed minimum steady live gain (about 0x916).
+     * This is relative light for metering, not a calibrated ISO. */
+    s->exposure[2] = s->exposure[1];
+    s->exposure[1] = s->exposure[0];
+    s->exposure[0] = (uint64_t)(frame * (1 + b[8]) - shutter) * 1000 *
+                     (4096 - 0x916) / (frame * (4096 - gain));
+}
+
+double a7r2_sensor_exposure(DeviceState *dev)
+{
+    return dev ? CXD_P2S(dev)->exposure[2] / 1000.0 : 1.0;
+}
+
 static void p2s_start(P2SState *s)
 {
+    if (s->dfe) {
+        p2s_exposure_packet(s);
+    }
     /* payload words 0x340.. hold one byte each; log the first 16 */
     uint32_t b[16];
     for (int i = 0; i < 16; i++) {
@@ -182,6 +222,9 @@ static void p2s_reset(DeviceState *dev)
     P2SState *s = CXD_P2S(dev);
     memset(s->r, 0, sizeof(s->r));
     s->status = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(s->exposure); i++) {
+        s->exposure[i] = 1000;
+    }
     s->kick_step = 0;
     s->busy = false;
     timer_del(s->done);
@@ -195,6 +238,8 @@ static void p2s_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mr);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     s->done = timer_new_ns(QEMU_CLOCK_VIRTUAL, p2s_done, s);
+    object_property_add_uint32_ptr(obj, "x-exposure-permille", &s->exposure[2],
+                                   OBJ_PROP_FLAG_READ);
 }
 
 static const Property p2s_props[] = {

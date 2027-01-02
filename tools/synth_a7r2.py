@@ -200,7 +200,7 @@ def region_backup(tree, region=None):
     return files[0]
 
 
-def volume(tree, index, size, template):
+def volume(tree, index, size, template, *, psd=None):
     fat = blank_fat(size)
     app = tree / "0800_appli"
     if index == 2:
@@ -216,6 +216,8 @@ def volume(tree, index, size, template):
             fat.add_file(name, (setting / name).read_bytes())
         for name in ("appfw_infra", "gps", "mode", "updater"):
             fat.add_dir(name)
+        if psd is not None:
+            fat.add_file("psd.bin", psd)
     elif index == 10:
         fat.add_file("config.spec", (app / "tmp/config.spec").read_bytes())
         # The 4.01 font list points both Chinese fonts at /tmp/images on
@@ -237,7 +239,7 @@ def volume(tree, index, size, template):
     return fat.image
 
 
-def build(tree: Path, out: Path, region=None):
+def build(tree: Path, out: Path, region=None, *, psd=None):
     rows = partitions(tree)
     template = region_backup(tree, region)
     with out.open("xb") as stream:
@@ -252,7 +254,7 @@ def build(tree: Path, out: Path, region=None):
             elif number == 4:
                 data = b"\xff" * size
             else:
-                data = volume(tree, number, size, template)
+                data = volume(tree, number, size, template, psd=psd)
             if not data or len(data) > size:
                 raise ValueError(f"invalid nflasha{number} length")
             stream.seek(start)

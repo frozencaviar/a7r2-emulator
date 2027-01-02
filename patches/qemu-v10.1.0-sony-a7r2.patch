@@ -236,3 +236,90 @@
 +        }
          goto read_done;
      }
+diff --git a/hw/char/pl011.c b/hw/char/pl011.c
+index 01335d9..51d22ce 100644
+--- a/hw/char/pl011.c
++++ b/hw/char/pl011.c
+@@ -31,8 +31,11 @@
+ #include "chardev/char-serial.h"
+ #include "qemu/log.h"
+ #include "qemu/module.h"
++#include "qemu/timer.h"
+ #include "trace.h"
+
++static unsigned int pl011_get_baudrate(const PL011State *s);
++
+ DeviceState *pl011_create(hwaddr addr, qemu_irq irq, Chardev *chr)
+ {
+     DeviceState *dev;
+@@ -194,6 +197,28 @@ static void pl011_fifo_rx_put(void *opaque, uint32_t value)
+         s->int_level |= INT_RX;
+         pl011_update(s);
+     }
++    if (s->rx_timeout) {
++        /*
++         * Receive timeout (PL011 TRM 2.4.3 / 3.3.13): RTIS is set when the
++         * RX FIFO is not empty and no further data has arrived for 32 bit
++         * periods; it is cleared by UARTICR or when the FIFO is emptied.
++         */
++        unsigned int baud = pl011_get_baudrate(s);
++        int64_t bits_ns = baud ? (32 * NANOSECONDS_PER_SECOND) / baud :
++                                 SCALE_MS;
++        timer_mod(s->rt_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + bits_ns);
++    }
++}
++
++static void pl011_rx_timeout(void *opaque)
++{
++    PL011State *s = opaque;
++
++    if (s->read_count > 0) {
++        s->int_level |= INT_RT;
++        pl011_update(s);
++    }
+ }
+
+ static void pl011_loopback_tx(PL011State *s, uint32_t value)
+@@ -258,6 +283,10 @@ static uint32_t pl011_read_rxdata(PL011State *s)
+     }
+     if (s->read_count == 0) {
+         s->flags |= PL011_FLAG_RXFE;
++        s->int_level &= ~INT_RT;
++        if (s->rt_timer) {
++            timer_del(s->rt_timer);
++        }
+     }
+     if (s->read_count == s->read_trigger - 1) {
+         s->int_level &= ~INT_RX;
+@@ -621,6 +650,7 @@ static const VMStateDescription vmstate_pl011 = {
+ static const Property pl011_properties[] = {
+     DEFINE_PROP_CHR("chardev", PL011State, chr),
+     DEFINE_PROP_BOOL("migrate-clk", PL011State, migrate_clk, true),
++    DEFINE_PROP_BOOL("rx-timeout", PL011State, rx_timeout, false),
+ };
+
+ static void pl011_init(Object *obj)
+@@ -647,6 +677,9 @@ static void pl011_realize(DeviceState *dev, Error **errp)
+
+     qemu_chr_fe_set_handlers(&s->chr, pl011_can_receive, pl011_receive,
+                              pl011_event, NULL, s, NULL, true);
++    if (s->rx_timeout) {
++        s->rt_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, pl011_rx_timeout, s);
++    }
+ }
+
+ static void pl011_reset(DeviceState *dev)
+diff --git a/include/hw/char/pl011.h b/include/hw/char/pl011.h
+index 299ca9b..3af74ab 100644
+--- a/include/hw/char/pl011.h
++++ b/include/hw/char/pl011.h
+@@ -51,6 +51,8 @@ struct PL011State {
+     qemu_irq irq[6];
+     Clock *clk;
+     bool migrate_clk;
++    bool rx_timeout;        /* model the receive timeout interrupt (RTIS) */
++    QEMUTimer *rt_timer;
+     const unsigned char *id;
+     /*
+      * Since some users embed this struct directly, we must

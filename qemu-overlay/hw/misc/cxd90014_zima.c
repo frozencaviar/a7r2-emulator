@@ -49,6 +49,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/misc/a7r2_optics.h"
 #include "qapi/error.h"
 #include "hw/dma/cxd90014_aif.h"
 #include <math.h>
@@ -89,11 +90,61 @@ static bool sa_ram(hwaddr addr, size_t bytes)
 
 typedef struct { unsigned w, h, ch; uint8_t *px; } SaPic;
 
+#include "a7r2_develop.c.inc"
+
 struct CxdStill {
     SaPic pic;
+    A7r2Develop *develop;
     uint8_t *raw;
     CxdMovieScene *movie;
 };
+
+void a7r2_develop_enable(CxdStill *still)
+{
+    if (!still->develop) {
+        still->develop = g_new0(A7r2Develop, 1);
+        still->develop->pending_exposure = 1024;
+    }
+}
+
+void a7r2_develop_exposure(CxdStill *still, double scale)
+{
+    /* Quantize the joint scene, shutter, gain and iris effect in Q10.
+     * Only the next rendered frame uses the new setting. */
+    still->develop->pending_exposure = lrint(CLAMP(scale, 0.0, 64.0) * 1024);
+}
+
+void a7r2_develop_prepare(CxdStill *still)
+{
+    develop_update(still->develop);
+}
+
+uint32_t a7r2_still_sample(CxdStill *still, unsigned x, unsigned y,
+                           unsigned w, unsigned h, bool develop)
+{
+    const SaPic *p = &still->pic;
+    if (!w || !h || x >= w || y >= h || !p->px || !p->w || !p->h) {
+        return 0xff000000u;
+    }
+    unsigned cw = p->w;
+    uint64_t ch = (uint64_t)cw * h / w;
+    uint8_t rgb[3];
+
+    if (ch > p->h) {
+        ch = p->h;
+        cw = (uint64_t)ch * w / h;
+    }
+    unsigned sx = (p->w - cw) / 2 + (uint64_t)x * cw / w;
+    unsigned sy = (p->h - ch) / 2 + (uint64_t)y * ch / h;
+    const uint8_t *px = p->px + ((size_t)sy * p->w + sx) * p->ch;
+    for (int k = 0; k < 3; k++) {
+        rgb[k] = px[p->ch == 1 ? 0 : k];
+    }
+    if (develop && still->develop) {
+        develop_rgb(still->develop, rgb);
+    }
+    return 0xff000000u | rgb[0] << 16 | rgb[1] << 8 | rgb[2];
+}
 
 void cxd90014_still_set_movie(CxdStill *still, CxdMovieScene *scene)
 {
@@ -408,6 +459,9 @@ static void sa_render(CxdZima *s, unsigned w, unsigned h, unsigned bar,
                              (c[kk] * (256 - wx) + d[kk] * wx) * wy;
                 row[x * 3 + k] = t >> 16;
             }
+            if (s->still->develop) {
+                develop_rgb(s->still->develop, row + x * 3);
+            }
         }
         for (unsigned x = 0; x < w; x += 2) {
             const uint8_t *r = row + x * 3;
@@ -492,6 +546,7 @@ static void movie_render(const uint8_t *src, unsigned w, unsigned h,
  */
 typedef struct SaScan {
     CxdZima *s;
+    uint32_t version;
     unsigned w, h, bar;
     uint8_t jq[2][64];
     GByteArray *ecs;
@@ -511,8 +566,11 @@ static uint32_t sa_encode(CxdZima *s, unsigned w, unsigned h,
         2 * bar >= h) {
         return 0;
     }
+    uint32_t version = !poster && s->still->develop ?
+                       develop_update(s->still->develop) : 0;
     for (unsigned i = 0; !poster && i < ARRAY_SIZE(cache); i++) {
         if (cache[i].ecs && cache[i].s == s && cache[i].w == w &&
+            cache[i].version == version &&
             cache[i].h == h && cache[i].bar == bar &&
             !memcmp(cache[i].jq, s->jq, sizeof(cache[i].jq))) {
             c = &cache[i];
@@ -535,6 +593,7 @@ static uint32_t sa_encode(CxdZima *s, unsigned w, unsigned h,
         c->ecs = cxd90014_jpeg_encode_422(y, cb, cr, w, h, s->jq[0],
                                           s->jq[1]);
         c->s = s;
+        c->version = version;
         c->w = w;
         c->h = h;
         c->bar = bar;

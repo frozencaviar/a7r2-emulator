@@ -51,6 +51,14 @@ For a custom scene, close QEMU and run this in the same shell. The helper conver
 python tools/a7r2_scene.py docs/images/a7r2-raw-lake.png -M sd-uhs-u3=on
 ```
 
+### Try a lens and colour preview
+
+Close the current instance, then follow the [optics guide](OPTICS.md#run-the-fixture)
+to attach an E-mount lens and enable colour development. You can run
+the focus and exposure experiments with the updater profile alone.
+The [phase-area experiment](PDAF.md#lens-id-and-the-area-display) uses a
+separate temporary image with owner-supplied calibration.
+
 ## Photograph and replay
 
 | Key | Action |

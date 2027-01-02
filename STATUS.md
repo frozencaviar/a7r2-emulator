@@ -7,7 +7,10 @@
 | Path | Observed result | Boundary |
 | --- | --- | --- |
 | Boot and UI | Two-stage boot to the Sony shooting screen, menu navigation and playback | Custom stage one loads the stock kernel, initrd and camera software from local inputs |
-| Live view | Moving luma ramp or a local grayscale scene under the camera UI | Optional input at the front end, no sensor noise, exposure model or autofocus loop |
+| [Live view and development](docs/OPTICS.md#colour-and-picture-profiles) | Optional colour preview and JPEG processing use the active white balance, colour matrix and tone curve | Synthetic input, no calibrated colour accuracy. RAW samples stay independent |
+| [Metering](docs/OPTICS.md#metering-and-exposure) | 99 zones and eight windows feed the firmware's exposure loop | Approximate shutter and gain with a two-update delay |
+| [Lens and focus](docs/OPTICS.md#what-the-focus-tests-establish) | 27 contrast windows, AF-S, AF-C, DMF, MF and focus-ring input | AF-C can oscillate. Magnified preview stays centred |
+| [Phase area](docs/PDAF.md#lens-id-and-the-area-display) | Lens ID affects the outline with private phase calibration. The guest enters the Scanless selector | No valid frame, signed phase result or phase-driven lens motion observed |
 | Controls | Half-press and full-press reach exposure and readout | SIO3 message exchange, simulated sensor metadata |
 | IBIS | Startup and mode commands receive replies | SIO4 protocol model only, no physical stabilization or controller firmware execution |
 | Storage | 4 GiB FAT32 card, media database creation and persistent stills | Optional UHS-I path negotiates SDR50. U3 is an advertised capability |
@@ -81,6 +84,6 @@ The separate [host experiment](docs/MOVIES.md) completed six takes, including 10
 
 ## Testing boundaries
 
-- [Test discovery](docs/BUILD.md#build-and-test) found 117 cases. With the public setup, 101 passed and 16 skipped. All 117 passed with local firmware, replay fixtures and the rebuilt helper. The manual full-system runs above are separate.
+- See [the public test run](docs/BUILD.md#build-and-test) and the separate [34 Scanless checks](docs/PDAF.md#offline-checks). Full-system runs require local camera files.
 - End-to-end tests require a local 4.01 update. A logical NAND is optional. Runtime files stay local.
 - Long sessions, other firmware revisions, EVF, full control coverage and hardware accuracy remain open. This is an experimental target for a dedicated QEMU checkout.

@@ -34,6 +34,8 @@
 #include "hw/boards.h"
 #include "hw/loader.h"
 #include "hw/char/pl011.h"
+#include "hw/qdev-clock.h"
+#include "hw/misc/a7r2_optics.h"
 #include "hw/cpu/a9mpcore.h"
 #include "hw/misc/unimp.h"
 #include "hw/arm/boot.h"
@@ -224,6 +226,8 @@ struct A7R2MachineState {
     bool lens_ekit;
     bool lens_pwr_req;              /* slot-B TX TLV 0x0A data[1] bit0 */
     DeviceState *lens_dev;          /* a5k-lens (lens=ekit) */
+    A7r2Optics optics;
+    Chardev *lens_uart;
     uint16_t sio4_sum;              /* SIO4 block loader */
     uint8_t sio4_seq;
     /* sub-micro power-off (docs/RE_REBOOT.md section A.5, 4.4) */
@@ -3403,7 +3407,22 @@ static void a7r2_init(MachineState *ms)
                 exit(1);
             }
         }
-        pl011_create(A7R2_UART_BASE + i * 0x1000, pic[GIC_ID(150 + i)], chr);
+        if (i == 1 && s->lens && !strcmp(s->lens, "ekit")) {
+            /* Oein 05742f1: RX DMA leaves a short tail for the PL011 RT IRQ. */
+            Clock *clk = clock_new(OBJECT(ms), "uart1-clk");
+            DeviceState *uart = qdev_new(TYPE_PL011);
+
+            clock_set_hz(clk, 48000000);
+            s->lens_uart = chr ? chr : qemu_chr_new("lens-line", "null", NULL);
+            qdev_prop_set_chr(uart, "chardev", s->lens_uart);
+            qdev_prop_set_bit(uart, "rx-timeout", true);
+            qdev_connect_clock_in(uart, "clk", clk);
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(uart), &error_fatal);
+            sysbus_mmio_map(SYS_BUS_DEVICE(uart), 0, A7R2_UART_BASE + 0x1000);
+            sysbus_connect_irq(SYS_BUS_DEVICE(uart), 0, pic[GIC_ID(151)]);
+        } else {
+            pl011_create(A7R2_UART_BASE + i * 0x1000, pic[GIC_ID(150 + i)], chr);
+        }
     }
 
     dev = qdev_new("cxd4115-timer");
@@ -3664,6 +3683,8 @@ static void a7r2_init(MachineState *ms)
 
     /* timing-event selector 0xF3C30000, IRQ 83 (8 ch) / 84 (10 src) */
     DeviceState *vph = dev;
+    s->optics.still = s->still;
+    a7r2_vph_set_optics(vph, &s->optics);
     s->movie_vph = vph;
     dev = qdev_new("cxd90014-evsel");
     /* engine frame event (source 29) is driven by the SYSV V clock */
@@ -3703,6 +3724,9 @@ static void a7r2_init(MachineState *ms)
         for (int i = 0; i < 2; i++) {
             DeviceState *p2s = qdev_new("cxd90014-p2s");
 
+            if (i == 0) {
+                s->optics.sensor = p2s;
+            }
             qdev_prop_set_bit(p2s, "dfe", true);
             sysbus_realize_and_unref(SYS_BUS_DEVICE(p2s), &error_fatal);
             sysbus_mmio_map(SYS_BUS_DEVICE(p2s), 0, 0xFC088000 + i * 0x1000);
@@ -3763,6 +3787,8 @@ static void a7r2_init(MachineState *ms)
                  * buffer; debug lv-source frames go there only
                  * (docs/RE_LIVEVIEW_IMAGE.md §2.1, §4) */
                 qdev_prop_set_int32(aif[i], "lv-ch", 3);
+                s->optics.source = aif[i];
+                a7r2_aif_set_optics(aif[i], &s->optics);
                 qdev_prop_set_uint32(aif[i], "lv-ram-size", 0x40000000);
             }
             sysbus_realize_and_unref(SYS_BUS_DEVICE(aif[i]), &error_fatal);
@@ -3835,6 +3861,7 @@ static void a7r2_init(MachineState *ms)
             sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[GIC_ID(81 + u)]);
         }
         dev = qdev_new("cxd90014-opd");
+        a7r2_opd_set_optics(dev, &s->optics);
         qdev_prop_set_bit(dev, "still-grid", true);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xF3030000);
@@ -3937,10 +3964,21 @@ static void a7r2_init(MachineState *ms)
              */
             DeviceState *mdma = dev;
             s->lens_dev = qdev_new("a5k-lens");
-            qdev_prop_set_bit(s->lens_dev, "short-pulse", true);
+            s->optics.lens = s->lens_dev;
             object_property_set_link(OBJECT(s->lens_dev), "mdma", OBJECT(mdma),
                                      &error_fatal);
+            object_property_set_link(OBJECT(s->lens_dev), "uart",
+                                     OBJECT(s->lens_uart), &error_fatal);
             sysbus_realize_and_unref(SYS_BUS_DEVICE(s->lens_dev), &error_fatal);
+            if (object_property_get_bool(OBJECT(s->lens_dev), "autofocus",
+                                         &error_fatal)) {
+                DeviceState *afe = qdev_new("cxd90014-afe");
+
+                object_property_set_link(OBJECT(afe), "lens",
+                                         OBJECT(s->lens_dev), &error_fatal);
+                sysbus_realize_and_unref(SYS_BUS_DEVICE(afe), &error_fatal);
+                sysbus_mmio_map(SYS_BUS_DEVICE(afe), 0, 0xF3021000);
+            }
             qdev_connect_gpio_out_named(s->gpio, "out", 5 * 32 + 4,
                                         qdev_get_gpio_in(s->lens_dev, 0));
             qdev_connect_gpio_out_named(s->gpio, "out", 2 * 32 + 11,
